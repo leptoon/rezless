@@ -46,8 +46,7 @@ import { HaltSignal, ResetScriptSignal } from './builtins/object.js'
 import { Mulberry32, seedFrom } from './random.js'
 import { inventoryItemName } from './inventory.js'
 import { faceTextureIsItem } from './builtins/slua-result-kinds.js'
-import { typedList, listElementTypes } from './values/list-types.js'
-import { boxedMap } from './values/nan.js'
+import { copyList, sameList, typedList } from './values/list-types.js'
 import { NULL_KEY } from './values/types.js'
 import { execHandler, StateChangeSignal } from './interpreter.js'
 import { buildCoveragePlan, CoverageCollector, coverageAsFits, mapCoverage } from './coverage.js'
@@ -71,7 +70,8 @@ import {
 } from './generated/constants.js'
 import { own } from './own.js'
 import { deterministicKey, scriptInstanceId } from './keys.js'
-import { Memory, RuntimeError, codeBytes } from './memory.js'
+import { codeBytes } from './code-size.js'
+import { Memory, RuntimeError, fieldPadding, startingList } from './memory.js'
 import { ScriptError } from './script-error.js'
 import { invalidPrograms } from './typecheck.js'
 import type { Experience } from './experience.js'
@@ -404,7 +404,10 @@ export class Script {
       source,
       coverage,
       // An SLua script's memory is its VM's to count and enforce.
-      memory: new Memory(codeBytes(ast), sluaSource === undefined && (this.memoryLimitSetting ?? false)),
+      memory: new Memory(
+        codeBytes(ast, options.functions) + fieldPadding(ast.globals),
+        sluaSource === undefined && (this.memoryLimitSetting ?? false),
+      ),
     }
     if (coverage) coverage.hitState('default')
 
@@ -1122,7 +1125,11 @@ export class Script {
       this.slua.setGlobal(name, value, inferred)
       return
     }
-    this.globals.set(name, { type: inferred, value } as EvalResult)
+    const set = { type: inferred, value } as EvalResult
+    this.globals.set(name, set)
+    // A copy made while the handler sleeps runs it again, and then needs this at the same place.
+    const run = (this.task ?? this.stepping)?.lsl
+    run?.sets.push({ call: run.journal.names.length, name, value: set })
   }
 
   /**
@@ -1210,7 +1217,7 @@ export class Script {
     // Stopped scripts come out of inventory reset (without on_rez), clearing globals, memory limit, and sleep.
     const reset = !this.running && (!this.crashed || !this.crashedRunning) && !this.dead
     // Sleeping LSL handlers finish with their locals and detected data ahead of on_rez.
-    if (!opts.fresh && !reset && this.task?.lsl) this.carrySleepingHandler(copy, { ...this.task, lsl: this.task.lsl })
+    const lists = !opts.fresh && !reset && this.task?.lsl ? this.carrySleepingHandler(copy, { ...this.task, lsl: this.task.lsl }) : undefined
     if (!this.slua) copy.state.coverage = this.state.coverage
     if (opts.fresh) return copy
     copy.detachedInHandler = this.detachedInHandler
@@ -1241,13 +1248,7 @@ export class Script {
         }
       }
     } else {
-      for (const g of this.ast.globals) {
-        const value = this.global(g.name)
-        const saved = Array.isArray(value)
-          ? typedList(boxedMap(value, copyValue), listElementTypes(value) ?? [])
-          : copyValue(value)
-        copy.setGlobal(g.name, saved)
-      }
+      copy.globals.restore(copyGlobals(this.globalValues(), lists))
       copy.state.currentState = this.state.currentState
     }
     copy.state.memory.limit = this.state.memory.limit
@@ -1761,34 +1762,65 @@ export class Script {
     this.step(task, task.busy ? undefined : new Set(this.linkset.clock.pendingEvents()))
   }
 
+  /** What the globals hold, in the order they are declared. */
+  private globalValues(): ReadonlyArray<EvalResult> {
+    return this.ast.globals.map(g => this.globals.get(g.name))
+  }
+
   private begin(handler: EventHandler, args: ReadonlyArray<EvalResult>, payload: Record<string, unknown>): void {
     const lsl: LslRun = {
       handler, args, payload,
       state: this.state.currentState,
-      globals: this.ast.globals.map(g => this.globals.get(g.name)),
+      globals: this.globalValues(),
+      sets: [],
       journal: { names: [], results: [], replayed: 0 },
     }
+    this.state.memory.lists.handlerStarts()
     this.step({ run: this.runHandler(handler.name, () => this.runHandlerChain(handler, args, lsl.journal), payload), startedAt: this.now, wakeAt: 0, lsl })
   }
 
   /**
    * Give `copy` the handler this script is asleep in, asleep at the same place. The copy runs
    * the handler again from the state it started in, taking each builtin's result from the
-   * journal instead of calling it, so nothing is said or done twice.
+   * journal instead of calling it, so nothing is said or done twice, and setting what a test set
+   * at the same places. Returns the copy's lists, which the handler's locals may hold too.
    */
-  private carrySleepingHandler(copy: Script, task: Task & { lsl: LslRun }): void {
-    const { handler, args, state, globals } = task.lsl
+  private carrySleepingHandler(copy: Script, task: Task & { lsl: LslRun }): ListCopies {
+    const { handler, args, state, sets, journal } = task.lsl
     // The copy gets the event's data, not the host's bookkeeping for the original's delivery.
     const payload = eventData(handler.name, task.lsl.payload)
-    this.ast.globals.forEach((g, i) => copy.globals.set(g.name, globals[i]!))
+    const lists: ListCopies = new Map()
+    const globals = copyGlobals(task.lsl.globals, lists)
+    copy.globals.restore(globals)
     copy.state.currentState = state
-    const lsl: LslRun = { ...task.lsl, payload, journal: { names: [...task.lsl.journal.names], results: [...task.lsl.journal.results], replayed: 0 } }
+    // The nth new list that the handler's variables held is the nth one in the second run, too.
+    const wanted = new Map<number | undefined, ReadonlyArray<LslValue>>()
+    for (const { value } of [...sets.map((set) => set.value), ...this.globalValues()]) {
+      if (Array.isArray(value)) wanted.set(this.state.memory.lists.arrivalOf(value), value)
+    }
+    const { lists: held } = copy.state.memory
+    held.handlerStarts()
+    held.onArrival = (again, number) => {
+      const list = wanted.get(number)
+      if (list && sameList(list, again)) lists.set(list, again)
+    }
+    const lsl: LslRun = { ...task.lsl, payload, globals, sets: [], journal: { names: [...journal.names], results: [...journal.results], replayed: 0 } }
+    lsl.journal.passed = (call) => {
+      for (let set = sets[lsl.sets.length]; set && set.call <= call; set = sets[lsl.sets.length]) {
+        const value = copyGlobals([set.value], lists)[0]!
+        copy.globals.set(set.name, value)
+        lsl.sets.push({ ...set, value })
+      }
+    }
     const run = copy.runHandler(handler.name, () => copy.runHandlerChain(handler, args, lsl.journal), payload)
-    // Only a global changed from outside while the handler slept can end the second run early.
+    // Only an array that a test changed in place while the handler slept can end the second run early.
     if (run.next().done || lsl.journal.replayed < lsl.journal.results.length) {
       throw new Error('cannot copy the sleeping handler: a second run does not reach its sleep')
     }
+    held.onArrival = undefined
+    lsl.journal.passed = undefined
     copy.task = { run, lsl, ...this.sleepIn(copy, task) }
+    return lists
   }
 
   /** `queued`, for a handler that wakes from a sleep: the queue as it was at the wake. */
@@ -2295,6 +2327,8 @@ interface LslRun {
   /** The state and the globals the handler started in. */
   readonly state: string
   readonly globals: ReadonlyArray<EvalResult>
+  /** What a test set globals to since then, each with the number of the call that was running or asleep. */
+  readonly sets: Array<{ readonly call: number; readonly name: string; readonly value: EvalResult }>
   readonly journal: Journal
 }
 
@@ -2385,7 +2419,7 @@ function literalToEval(
         elems.push(r.value)
         types.push(r.type)
       }
-      return { type: 'list', value: typedList(elems, types) }
+      return { type: 'list', value: startingList(typedList(elems, types)) }
     }
     case 'UnaryExpression': {
       const inner = literalToEval(env, expr.argument)
@@ -2457,4 +2491,16 @@ const SLUA_PLACEHOLDER: Ast = parse('default {}', '<slua>').script
 /** A copy of a global's value or list element. structuredClone would drop a NaN's sign. */
 function copyValue(value: LslValue): LslValue {
   return typeof value === 'object' && !Array.isArray(value) ? { ...value } : value
+}
+
+/** A copied script's lists, each by the original's list that it is the copy of. */
+type ListCopies = Map<LslValue, LslValue>
+
+/** A copy of what a script's globals hold. A list that several of them hold, or that is in `lists`, has one copy. */
+function copyGlobals(globals: ReadonlyArray<EvalResult>, lists: ListCopies = new Map()): ReadonlyArray<EvalResult> {
+  return globals.map(({ type, value }) => {
+    if (!Array.isArray(value)) return { type, value: copyValue(value) }
+    if (!lists.has(value)) lists.set(value, copyList(value, copyValue))
+    return { type, value: lists.get(value)! }
+  })
 }
